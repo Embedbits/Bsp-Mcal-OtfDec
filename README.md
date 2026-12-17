@@ -15,7 +15,10 @@ This README is the landing page and the **specification of the interface** (mast
 own README with everything that is specific to the family: the instances of the device, their settings and the status of
 the implementation.
 
-> **Status: design.** No implementation exists yet, the interface below is a proposal. Stories and branches follow.
+> **Status: STM32H5 implemented** (branch `Dev/STM32H5`, local, not pushed). Unit tests on the 12 STM32H5 lines
+> (nonsecure and secure state build), integration tests compiled for all lines and run on a NUCLEO-H533RE where the
+> TrustZone of the product is disabled; the tests which need an Octo-SPI memory with an encrypted image are ignored.
+> The other families follow the same interface. See "STM32H5 implementation" below for the details and the deviations.
 
 ---
 
@@ -70,7 +73,7 @@ master.
 
 | Family | Branch | Engine | Status |
 |---|---|---|---|
-| STM32H5 | `Dev/STM32H5` | `OTFDEC1` on STM32H533, H553, H573 and H5F (`OTFDEC2` on the H5F lines with the second Octo-SPI): AES-CTR 128-bit, four regions of the 4 KB granularity each with the key, nonce and version, the key CRC, the enhanced execute-only mode, the Octo-SPI pre-fetch support, secure-only programming | planned (first) |
+| STM32H5 | `Dev/STM32H5` | `OTFDEC1` on STM32H533, H553, H573 and H5F (`OTFDEC2` on the H5F lines with the second Octo-SPI): AES-CTR 128-bit, four regions of the 4 KB granularity each with the key, nonce and version, the key CRC, the enhanced execute-only mode, the Octo-SPI pre-fetch support, secure-only programming | implemented on `Dev/STM32H5` (local) |
 | STM32U5 | `Dev/STM32U5` | `OTFDEC1`, `OTFDEC2` on the lines that have them | planned |
 | STM32H7 | `Dev/STM32H7` | `OTFDEC1`, `OTFDEC2` on the lines that have them | planned |
 | STM32U3 | `Dev/STM32U3` | device dependent | planned |
@@ -114,6 +117,52 @@ before it touches a register.
 | `otfDec_RegionConfig_t` | Start and end address, key (16 bytes), nonce (8 bytes), version (2 bytes), mode, the expected key CRC |
 | `otfDec_RegionState_t` | `OTFDEC_REGION_DISABLED`, `OTFDEC_REGION_ACTIVE`, `OTFDEC_REGION_LOCKED` |
 | Callbacks | `ErrorCallback( regionId, errorMask )` (security error, key error) |
+
+---
+
+## STM32H5 implementation
+
+| Item | STM32H5 |
+|---|---|
+| Engines | `OTFDEC_PERIPH_1` (OTFDEC1, window of OCTOSPI1) on STM32H533, H553, H573, H5F4, H5F5; `OTFDEC_PERIPH_2` (OTFDEC2, window of OCTOSPI2) on STM32H5F4 and H5F5. A line without OTFDEC1 compiles, every function returns `OTFDEC_REQUEST_ERROR`. |
+| Regions | Four per engine, granularity 4096 bytes. The range is inside the 256 MB window of the interface (the hardware keeps the address bits 27:0). |
+| Region sequence | Mode and version, then the key (KEYR0 first), the module compares the key CRC of the hardware with the CRC it computes from the key (reference manual algorithm) - a mismatch returns the error and the region stays disabled - then the range and the nonce, each verified by read-back. |
+| Byte order | `Key[ 0 ]` is the most significant byte of the 128-bit key (KEYR3 holds `Key[ 0..3 ]`), `Nonce[ 0 ]` the most significant byte of the 64-bit nonce (NONCER1 holds `Nonce[ 0..3 ]`). The counter block is `NONCE || 0x0000 || VERSION || 0b00 || region - 1 || address[31:4]`. |
+| Lock | `OtfDec_Set_RegionLock` sets the configuration lock (the key lock is set by the hardware with it) until the reset of the engine. |
+| Deinitialization | Disables the interrupt and removes the callback. The clock, the regions and the locks stay (the engine is in the path of the memory-mapped reads). |
+
+### TrustZone
+
+The project builds are nonsecure. When TrustZone is enabled in the product the registers of the engine are writable by
+secure code only. The module is built either for the secure state (`__ARM_FEATURE_CMSE` is 3) or for the nonsecure state:
+
+- Secure build: all functions work, the Flash module is not asked.
+- Nonsecure build: `OtfDec_Init` reads the TrustZone state from the Flash module (`Flash_Init` first). With TrustZone
+  disabled all functions work. With TrustZone enabled the functions which write a register (`OtfDec_Set_RegionConfig`,
+  `OtfDec_Set_RegionActive`, `OtfDec_Set_RegionInactive`, `OtfDec_Set_RegionLock`, and the interrupt enable of
+  `OtfDec_Init` with an error callback) return `OTFDEC_REQUEST_ERROR`; `OtfDec_Init` without a callback and the getters
+  (`OtfDec_Get_RegionState`, `OtfDec_Get_KeyCrc`, `OtfDec_Get_LockState`, `OtfDec_Get_IrqPriority`) stay available.
+
+The assignment of the engine to the secure world is done by the application with the Gtzc module.
+
+### Deviations from the interface proposal
+
+- `otfDec_Config_t` holds the engine (`PeriphId`), the error callback and the interrupt priority.
+- The error callback is `ErrorCallback( periphId, errorMask )`: the hardware reports the error of the engine, not of a
+  region.
+- `otfDec_RegionConfig_t` has no expected key CRC: the module computes the CRC from the key and compares it with the CRC
+  of the hardware. `EndAddress` is the last byte of the region (the low 12 bits are set).
+- `OtfDec_Task` has no work (the errors are handled in the interrupt).
+- `otfDec_LockState_t` also reports a key lock set without the configuration lock (it can only be set by other code).
+
+### Tests
+
+- Unit tests (`Tests/UnitTests`, one source built twice: nonsecure and secure state): the register write order, the key
+  CRC (hardware model of RegMem, reference values 0xCC and 0x17), the range checks, the overlap, the lock, the read-back
+  failures, the interrupt handler, the nonsecure TrustZone path, the second engine, the line without the engine.
+- Integration tests (`Tests/IntegrationTests`): the key CRC of the real hardware, the region activation, the overlap,
+  the lock. The read of a decrypted image, the execution in place and the execute-only refusal need an Octo-SPI memory
+  with an offline encrypted image and are ignored.
 
 ---
 
